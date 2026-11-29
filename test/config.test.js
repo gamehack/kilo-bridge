@@ -31,3 +31,9 @@ test("accepts arbitrary absolute session directories, including filesystem root"
     { workspaceKey: "host", directory: "/home/ubuntu", title: "Kilo session" });
   assert.throws(() => validateCommand({ command_type: "create_session", payload: { directory: "relative/project" } }, config), /absolute/);
 });
+
+ test("idle poll defaults to 60 seconds and rejects invalid values", () => {
+  assert.equal(loadConfig(env()).idlePollIntervalMs, 60000);
+  assert.equal(loadConfig(env({ BRIDGE_IDLE_POLL_INTERVAL_MS: "120000" })).idlePollIntervalMs, 120000);
+  assert.throws(() => loadConfig(env({ BRIDGE_IDLE_POLL_INTERVAL_MS: "0" })), /positive integer/);
+});

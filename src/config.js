@@ -44,6 +44,7 @@ export function loadConfig(env = process.env) {
     defaultDirectory: path.resolve(defaultDirectory),
     bridgeId: env.BRIDGE_ID || `${os.hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`,
     pollIntervalMs: positiveInt(env.BRIDGE_POLL_INTERVAL_MS, 10000, "BRIDGE_POLL_INTERVAL_MS"),
+    idlePollIntervalMs: positiveInt(env.BRIDGE_IDLE_POLL_INTERVAL_MS, 60000, "BRIDGE_IDLE_POLL_INTERVAL_MS"),
     requestTimeoutMs: positiveInt(env.BRIDGE_REQUEST_TIMEOUT_MS, 30000, "BRIDGE_REQUEST_TIMEOUT_MS"),
     claimLeaseSeconds: positiveInt(env.BRIDGE_CLAIM_LEASE_SECONDS, 60, "BRIDGE_CLAIM_LEASE_SECONDS"),
     logLevel: env.LOG_LEVEL || "info"
