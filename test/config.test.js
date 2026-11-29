@@ -50,3 +50,10 @@ test("accepts arbitrary absolute session directories, including filesystem root"
     { workspaceKey: "host", directory: "/home/ubuntu", title: "Kilo session" });
   assert.throws(() => validateCommand({ command_type: "create_session", payload: { directory: "relative/project" } }, config), /absolute/);
 });
+
+test("broker idle polling has a configurable default and rejects zero", () => {
+  const env = { KILO_BROKER_URL: "https://example.supabase.co/functions/v1/kilo-host-broker", KILO_BROKER_TOKEN: "a".repeat(64), BRIDGE_HOST_ID: "macbook-01" };
+  assert.equal(loadConfig(env).brokerIdlePollIntervalMs, 60000);
+  assert.equal(loadConfig({...env, BRIDGE_BROKER_IDLE_POLL_INTERVAL_MS:"30000"}).brokerIdlePollIntervalMs,30000);
+  assert.throws(()=>loadConfig({...env,BRIDGE_BROKER_IDLE_POLL_INTERVAL_MS:"0"}), /positive integer/);
+});

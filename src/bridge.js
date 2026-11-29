@@ -33,12 +33,20 @@ export class Bridge {
     this.channel = null;
     this.sseAbort = null;
     this.ssePromise = null;
+    this.started = false;
+    this.wakeRunning = false;
+    this.pendingWake = false;
+    this.dbHealthy = true;
+    this.activeSessions = new Set();
+    this.activeUnknown = true;
+    this.lastExpiryScan = null;
+    this.lastSseWake = null;
   }
 
   async start() {
     await this.kilo.health();
+    this.started = true;
     this.channel = this.store.subscribe(() => this.wake());
-    this.timer = setInterval(() => this.wake(), this.config.pollIntervalMs);
     this.sseAbort = new AbortController();
     this.ssePromise = this.listenSse(this.sseAbort.signal);
     this.wake();
@@ -48,35 +56,105 @@ export class Bridge {
 
   async stop() {
     this.stopped = true;
-    clearInterval(this.timer);
+    clearTimeout(this.timer);
+    this.timer = null;
     this.sseAbort?.abort();
     await this.store.unsubscribe(this.channel);
     await this.ssePromise?.catch(() => {});
     this.logger.info("bridge.stopped");
   }
 
+  expiryScanInterval() {
+    return Math.min(60000, (this.config.claimLeaseSeconds ?? 60) * 1000);
+  }
+
+  nextPollInterval() {
+    const normal = this.config.pollIntervalMs ?? 10000;
+    // Broker clients have no Realtime. Idle polling is an explicit latency/cost tradeoff.
+    const idle = Math.max(normal, this.config.brokerIdlePollIntervalMs ?? 60000);
+    const cadence = this.config.brokerUrl && this.dbHealthy && !this.activeUnknown && this.activeSessions.size === 0 ? idle : normal;
+    const untilScan = this.lastExpiryScan === null ? normal :
+      Math.max(0, this.expiryScanInterval() - (Date.now() - this.lastExpiryScan));
+    return Math.min(cadence, Math.max(normal, untilScan));
+  }
+
   wake() {
-    if (this.stopped || this.busy) return;
-    void this.tick().catch((error) => this.logger.error("bridge.tick_failed", { error: errorObject(error) }));
+    if (this.stopped || !this.started) return;
+    if (this.busy || this.wakeRunning) {
+      this.pendingWake = true;
+      return;
+    }
+    this.wakeRunning = true;
+    clearTimeout(this.timer);
+    this.timer = null;
+    void this.tick().then(() => {
+      this.dbHealthy = true;
+    }).catch((error) => {
+      this.dbHealthy = false;
+      this.activeUnknown = true;
+      this.logger.error("bridge.tick_failed", { error: errorObject(error) });
+    }).finally(() => {
+      this.wakeRunning = false;
+      if (this.stopped) return;
+      const pending = this.pendingWake;
+      this.pendingWake = false;
+      if (pending && this.dbHealthy) this.wake();
+      else this.timer = setTimeout(() => this.wake(), this.nextPollInterval());
+    });
+  }
+
+  wakeFromSse(event) {
+    const payload = event?.payload ?? event;
+    const props = payload?.properties ?? {};
+    const type = payload?.type;
+    const sessionId = props.sessionID ?? props.sessionId ?? props.info?.sessionID;
+    if (!this.activeSessions.has(sessionId)) return;
+    if (!["session.idle", "session.error", "permission.asked", "permission.replied"].includes(type)
+        && !(type === "session.status" && props.status?.type === "idle")) return;
+    const time = Date.now();
+    if (this.lastSseWake !== null && time - this.lastSseWake < 1000) return;
+    this.lastSseWake = time;
+    this.wake();
   }
 
   async tick() {
     if (this.busy || this.stopped) return;
     this.busy = true;
     try {
-      const expired = await this.store.expiredClaims();
-      for (const command of expired) await this.store.event({ command_id: command.id,
-        session_id: command.session_id, event_type: "command.lease_expired", payload: {} });
+      if (this.lastExpiryScan === null || Date.now() - this.lastExpiryScan >= this.expiryScanInterval()) {
+        const expired = await this.store.expiredClaims();
+        for (const command of expired) await this.store.event({ command_id: command.id,
+          session_id: command.session_id, event_type: "command.lease_expired", payload: {} });
+        this.lastExpiryScan = Date.now();
+      }
 
-      for (let n = 0; n < 5; n++) {
+      for (let n = 0; n < 5 && !this.stopped; n++) {
         const command = await this.store.claim(this.config.bridgeId, this.config.claimLeaseSeconds);
         if (!command) break;
         await this.execute(command);
+        if (n === 4) this.pendingWake = true;
       }
-      for (const session of await this.store.sessionsActive()) {
-        await this.reconcile(session).catch((error) => this.logger.warn("session.poll_failed",
-          { session_id: session.id, error: errorObject(error) }));
+      if (this.stopped) return;
+      const active = new Set();
+      let unknown = false;
+      const sessions = await this.store.sessionsActive();
+      for (const session of sessions) {
+        // Uncertain sessions are retained for manual reconciliation, never revived or polled.
+        if (session.status === "needs_reconciliation") continue;
+        try {
+          if (await this.reconcile(session)) {
+            if (session.kilo_session_id) active.add(session.kilo_session_id);
+            else unknown = true;
+          }
+        } catch (error) {
+          unknown = true;
+          if (session.kilo_session_id) active.add(session.kilo_session_id);
+          this.logger.warn("session.poll_failed", { session_id: session.id, error: errorObject(error) });
+        }
       }
+      // A capped response might hide active sessions; fail back to normal cadence.
+      this.activeUnknown = unknown || sessions.length >= 100;
+      this.activeSessions = active;
     } finally {
       this.busy = false;
     }
@@ -251,12 +329,13 @@ export class Bridge {
   }
 
   async reconcile(session) {
-    if (!session.kilo_session_id || !session.current_command_id) return;
+    if (!session.kilo_session_id || !session.current_command_id) return false;
+    if (!["running", "awaiting_approval"].includes(session.status)) return false;
     const command = await this.store.command(session.current_command_id);
-    if (!command || isTerminal(command.status)) return;
+    if (!command || isTerminal(command.status)) return false;
     // Never revive an uncertain or detached turn by approving its requests.
     if (!["running", "awaiting_approval"].includes(session.status) ||
-        !["running", "awaiting_approval"].includes(command.status) || command.session_id !== session.id) return;
+        !["running", "awaiting_approval"].includes(command.status) || command.session_id !== session.id) return false;
     let directory;
     try {
       directory = assertHostDirectory(session.directory, this.config);
@@ -266,9 +345,9 @@ export class Bridge {
       await this.store.updateSession(session.id, { status: "needs_reconciliation" });
       await this.store.event({ command_id: command.id, session_id: session.id,
         event_type: "turn.directory_invalid", payload: { name: error?.name || "Error" } });
-      return;
+      return false;
     }
-    if (this.config.bridgeHostId && (session.host_id !== this.config.bridgeHostId || command.target_host !== this.config.bridgeHostId)) return;
+    if (this.config.bridgeHostId && (session.host_id !== this.config.bridgeHostId || command.target_host !== this.config.bridgeHostId)) return false;
     const permissions = await this.kilo.pendingPermissions(directory);
     if (!Array.isArray(permissions)) throw new Error("Invalid permission list");
     const pending = permissions.filter((p) => p.sessionID === session.kilo_session_id && typeof p.id === "string" && p.id);
@@ -293,7 +372,7 @@ export class Bridge {
           if (outcome === "uncertain" || outcome === "inactive") break;
         }
       }
-      return;
+      return true;
     }
     // Questions also block unattended agents, but answering them is outside v0.1.
     const questions = await this.kilo.pendingQuestions(directory).catch((error) => {
@@ -306,7 +385,7 @@ export class Bridge {
         await this.store.updateCommand(command.id, { status: "needs_reconciliation",
           error: { name: "QuestionPending", message: "Kilo is waiting for a question response" } });
       }
-      return;
+      return false;
     }
     const statuses = await this.kilo.status(directory);
     const state = statuses?.[session.kilo_session_id];
@@ -315,11 +394,11 @@ export class Bridge {
         await this.store.updateSession(session.id, { status: "running" });
         await this.store.updateCommand(command.id, { status: "running" });
       }
-      return;
+      return true;
     }
     const messages = await this.kilo.messages(directory, session.kilo_session_id);
     const assistant = Array.isArray(messages) ? lastAssistant(messages, command) : null;
-    if (!assistant || !assistant.info?.time?.completed || assistant.info.finish === "tool-calls") return; // Avoid declaring success on an empty idle observation.
+    if (!assistant || !assistant.info?.time?.completed || assistant.info.finish === "tool-calls") return true; // Avoid declaring success on an empty idle observation.
     const failed = Boolean(assistant.info.error);
     const result = { ...command.result, final_message: finalText(assistant),
       assistant_message_id: assistant.info.id, finish: assistant.info.finish || null };
@@ -329,6 +408,7 @@ export class Bridge {
     await this.store.event({ command_id: command.id, session_id: session.id,
       event_type: "turn.completed", payload: { failed, final_message_chars: result.final_message.length } });
     this.logger.info("turn.completed", { command_id: command.id, session_id: session.id, failed });
+    return false;
   }
 
   async listenSse(signal) {
@@ -336,10 +416,7 @@ export class Bridge {
     while (!signal.aborted) {
       try {
         await this.kilo.streamEvents(async (event) => {
-          const type = event?.payload?.type || event?.type;
-          if (["session.idle", "session.error", "permission.asked", "permission.replied", "session.status"].includes(type)) {
-            this.wake();
-          }
+          this.wakeFromSse(event);
         }, signal);
         delay = 1000;
       } catch (error) {
