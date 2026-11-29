@@ -25,3 +25,7 @@ Before considering the MVP operational, verify all of the following:
 Logs: `journalctl -u kilo-bridge.service -n 100 --no-pager`.
 
 This is a single-worker MVP. If status is `needs_reconciliation`, inspect the local Kilo session and external effects before submitting new instructions.
+
+## Adaptive database polling
+
+`BRIDGE_POLL_INTERVAL_MS` (default 10000) remains the active-turn and disconnected-Realtime fallback cadence. `BRIDGE_IDLE_POLL_INTERVAL_MS` (default 60000) applies only with a subscribed Realtime channel and no active turn. Realtime INSERT events are scoped to the configured host. Native SSE wakes are scoped to known active sessions and meaningful completion/permission events; periodic reconciliation remains authoritative. Lease expiry scans are rate-limited independently (at most once per configured lease or 60 seconds, whichever is shorter, subject to tick cadence). No model or permission-policy change. Test each host's subscription and fallback before production rollout; compare API gateway requests and billing Usage before/after.

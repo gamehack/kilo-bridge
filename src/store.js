@@ -16,11 +16,13 @@ export function createStore(config, logger) {
   const host = config.bridgeHostId;
   const scoped = (query, field) => host ? query.eq(field, host) : query;
   return {
-    subscribe(wake) {
-      return client.channel("kilo-bridge-commands")
-        .on("postgres_changes", { event: "INSERT", schema: "coord", table: "kilo_commands" }, () => wake())
+    subscribe(wake, onStatus) {
+      return client.channel("kilo-bridge-commands" + (host ? ":" + host : ""))
+        .on("postgres_changes", { event: "INSERT", schema: "coord", table: "kilo_commands",
+          ...(host ? { filter: "target_host=eq." + host } : {}) }, () => wake())
         .subscribe((status, error) => {
-          if (status === "SUBSCRIBED") wake();
+          if (onStatus) onStatus(status);
+          else if (status === "SUBSCRIBED") wake();
           if (error) logger.warn("realtime.error", { message: error.message });
         });
     },
