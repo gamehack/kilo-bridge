@@ -67,6 +67,8 @@ if (mode === "start" || mode === "service") {
   process.env.KILO_SERVER_URL = "http://127.0.0.1:4096";
   process.env.KILO_MODEL = "nvidia/nemotron-3.5-super-vl:free";
   process.env.BRIDGE_POLL_INTERVAL_MS = "10000";
+  // Keep host-scoped HTTPS broker mode: no Realtime or service-role credentials.
+  process.env.BRIDGE_BROKER_IDLE_POLL_INTERVAL_MS ??= "60000";
   console.log(mode === "service" ? "Starting launchd-managed MacBook Bridge" : "Starting attended MacBook Bridge in foreground; Ctrl+C to stop.");
   await import("../src/index.js");
 }
